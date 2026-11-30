@@ -205,6 +205,9 @@ func (s *h2MuxClientSession) MarkDead(conn *http2.ClientConn) {
 }
 
 func (s *h2MuxClientSession) Open() (net.Conn, error) {
+	if s.IsClosed() {
+		return nil, net.ErrClosed
+	}
 	pipeInReader, pipeInWriter := io.Pipe()
 	request := &http.Request{
 		Method: http.MethodConnect,

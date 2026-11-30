@@ -35,6 +35,7 @@ type clientSession struct {
 	abstractSession
 	element *list.Element[*clientSession]
 	streams int
+	waiters int
 	ready   chan struct{}
 	err     error
 	cancel  context.CancelFunc
@@ -50,7 +51,9 @@ func (s *clientSession) CanTakeNewRequest() bool {
 
 func (s *clientSession) Close() error {
 	if s.abstractSession == nil {
-		s.cancel()
+		if s.cancel != nil {
+			s.cancel()
+		}
 		return nil
 	}
 	return s.abstractSession.Close()
@@ -205,12 +208,17 @@ func (c *Client) offer(ctx context.Context) (*clientSession, error) {
 	if session == nil {
 		session = c.offerNew(ctx)
 	}
-	session.streams++
+	if session.abstractSession != nil {
+		session.streams++
+		c.access.Unlock()
+		return session, nil
+	}
+	session.waiters++
 	c.access.Unlock()
 	select {
 	case <-session.ready:
 	case <-ctx.Done():
-		c.releaseStream(session, keepSessionFromContext(ctx))
+		c.releaseWaiter(session)
 		return nil, ctx.Err()
 	}
 	if session.err != nil {
@@ -229,24 +237,52 @@ func (c *Client) selectSession(sessions []*clientSession) *clientSession {
 	session := common.MinBy(common.Filter(sessions, func(it *clientSession) bool {
 		return it.CanTakeNewRequest()
 	}), func(it *clientSession) int {
-		return it.streams
+		return it.streams + it.waiters
 	})
 	if session == nil {
 		return nil
 	}
-	if session.streams == 0 {
+	numStreams := session.streams + session.waiters
+	if numStreams == 0 {
 		return session
 	}
 	if c.maxConnections > 0 {
-		if len(sessions) >= c.maxConnections || session.streams < c.minStreams {
+		if len(sessions) >= c.maxConnections || numStreams < c.minStreams {
 			return session
 		}
 	} else {
-		if c.maxStreams > 0 && session.streams < c.maxStreams {
+		if c.maxStreams > 0 && numStreams < c.maxStreams {
 			return session
 		}
 	}
 	return nil
+}
+
+func (c *Client) releaseWaiter(session *clientSession) {
+	c.access.Lock()
+	if session.abstractSession != nil {
+		c.access.Unlock()
+		c.releaseStream(session, false)
+		return
+	}
+	if session.waiters == 0 {
+		c.access.Unlock()
+		return
+	}
+	session.waiters--
+	if session.waiters > 0 {
+		c.access.Unlock()
+		return
+	}
+	if session.element != nil {
+		c.connections.Remove(session.element)
+		session.element = nil
+	}
+	cancel := session.cancel
+	c.access.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (c *Client) releaseStream(session *clientSession, keepSession bool) {
@@ -272,7 +308,12 @@ func (c *Client) offerNew(ctx context.Context) *clientSession {
 		muxSession, err := c.dialSession(ctx)
 		cancel()
 		c.access.Lock()
-		if session.element == nil {
+		session.cancel = nil
+		if session.element == nil || session.waiters == 0 {
+			if session.element != nil {
+				c.connections.Remove(session.element)
+				session.element = nil
+			}
 			if err == nil {
 				muxSession.Close()
 			}
@@ -283,8 +324,9 @@ func (c *Client) offerNew(ctx context.Context) *clientSession {
 			session.err = err
 		} else {
 			session.abstractSession = muxSession
-			session.cancel = nil
+			session.streams = session.waiters
 		}
+		session.waiters = 0
 		close(session.ready)
 		c.access.Unlock()
 	}()
@@ -381,7 +423,7 @@ func (c *Client) CloseIdleConnections() {
 	for element := c.connections.Front(); element != nil; {
 		nextElement := element.Next()
 		session := element.Value
-		if session.streams == 0 {
+		if session.streams == 0 && session.waiters == 0 {
 			c.connections.Remove(element)
 			session.element = nil
 			closing = append(closing, session)

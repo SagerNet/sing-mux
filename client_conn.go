@@ -223,22 +223,15 @@ func (c *clientPacketConn) FrontHeadroom() int {
 }
 
 func (c *clientPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	if !c.responseRead {
-		err = c.readResponse()
-		if err != nil {
-			return
-		}
-		c.responseRead = true
-	}
-	var length uint16
-	err = binary.Read(c.conn, binary.BigEndian, &length)
+	n, err = c.Read(p)
 	if err != nil {
 		return
 	}
-	if cap(p) < int(length) {
-		return 0, nil, io.ErrShortBuffer
+	if c.destination.IsDomain() {
+		addr = c.destination
+	} else {
+		addr = c.destination.UDPAddr()
 	}
-	n, err = io.ReadFull(c.conn, p[:length])
 	return
 }
 
@@ -257,6 +250,10 @@ func (c *clientPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	err = c.ReadBuffer(buffer)
+	if err != nil {
+		return
+	}
+	destination = c.destination
 	return
 }
 

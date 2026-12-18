@@ -35,6 +35,7 @@ func (c *clientPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.S
 		return nil, M.Socksaddr{}, err
 	}
 	c.readWaitOptions.PostReturn(buffer)
+	destination = c.destination
 	return
 }
 

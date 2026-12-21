@@ -14,8 +14,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
-
-	"github.com/hashicorp/yamux"
 )
 
 type Client struct {
@@ -122,8 +120,8 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 			return nil, err
 		}
 		conn := &clientConn{Conn: stream, destination: destination}
-		if c.protocol == ProtocolH2Mux || c.protocol == ProtocolYAMux {
-			return &clientConnWithCloseWrite{clientConn: conn}, nil
+		if closer, ok := stream.Conn.(N.WriteCloser); ok {
+			return &clientConnWithCloseWrite{clientConn: conn, closer: closer}, nil
 		}
 		return conn, nil
 	case N.NetworkUDP:
@@ -147,7 +145,7 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 	return &clientPacketAddrConn{AbstractConn: extendedConn, conn: extendedConn, destination: destination}, nil
 }
 
-func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
+func (c *Client) openStream(ctx context.Context) (*clientStream, error) {
 	var (
 		session *clientSession
 		stream  net.Conn
@@ -173,18 +171,9 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	keepSession := keepSessionFromContext(ctx)
-	onClose := func() {
+	return &clientStream{Conn: stream, onClose: sync.OnceFunc(func() {
 		c.releaseStream(session, keepSession)
-	}
-	if yamuxStream, ok := stream.(*yamux.Stream); ok {
-		return &yamuxWrapStream{Stream: yamuxStream, onClose: onClose}, nil
-	}
-	if c.protocol == ProtocolH2Mux {
-		wrapped := newWrapStreamCloseWrite(stream)
-		wrapped.onClose = onClose
-		return wrapped, nil
-	}
-	return &wrapStream{Conn: stream, onClose: onClose}, nil
+	})}, nil
 }
 
 func (c *Client) offer(ctx context.Context) (*clientSession, error) {
@@ -375,7 +364,7 @@ func (c *Client) brutalExchange(sessionConn net.Conn, session abstractSession) e
 	if err != nil {
 		return err
 	}
-	conn := &clientConn{Conn: &wrapStream{Conn: stream}, destination: M.Socksaddr{Fqdn: BrutalExchangeDomain}}
+	conn := &clientConn{Conn: stream, destination: M.Socksaddr{Fqdn: BrutalExchangeDomain}}
 	err = WriteBrutalRequest(conn, c.brutal.ReceiveBPS)
 	if err != nil {
 		return err

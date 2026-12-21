@@ -13,6 +13,29 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+type clientStream struct {
+	net.Conn
+	onClose func()
+}
+
+func (s *clientStream) Close() error {
+	err := s.Conn.Close()
+	s.onClose()
+	return err
+}
+
+func (s *clientStream) Upstream() any {
+	return s.Conn
+}
+
+func (s *clientStream) ReaderReplaceable() bool {
+	return true
+}
+
+func (s *clientStream) WriterReplaceable() bool {
+	return true
+}
+
 type clientConn struct {
 	net.Conn
 	destination    M.Socksaddr
@@ -95,10 +118,16 @@ func (c *clientConn) Upstream() any {
 
 type clientConnWithCloseWrite struct {
 	*clientConn
+	closer N.WriteCloser
 }
 
 func (c *clientConnWithCloseWrite) CloseWrite() error {
-	return N.CloseWrite(c.Conn)
+	if !c.requestWritten {
+		if _, err := c.Write(nil); err != nil {
+			return err
+		}
+	}
+	return c.closer.CloseWrite()
 }
 
 var _ N.NetPacketConn = (*clientPacketConn)(nil)

@@ -4,7 +4,6 @@ import (
 	"io"
 	"net"
 	"reflect"
-	"sync"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/smux"
@@ -97,32 +96,38 @@ type yamuxSession struct {
 	*yamux.Session
 }
 
+func (y *yamuxSession) Open() (net.Conn, error) {
+	stream, err := y.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	return &yamuxWrapStream{stream}, nil
+}
+
+func (y *yamuxSession) Accept() (net.Conn, error) {
+	stream, err := y.AcceptStream()
+	if err != nil {
+		return nil, err
+	}
+	return &yamuxWrapStream{stream}, nil
+}
+
 func (y *yamuxSession) CanTakeNewRequest() bool {
 	return true
 }
 
 type yamuxWrapStream struct {
 	*yamux.Stream
-	closeOnce sync.Once
-	onClose   func()
-}
-
-func (w *yamuxWrapStream) Close() error {
-	err := w.Stream.Close()
-	if w.onClose != nil {
-		w.closeOnce.Do(w.onClose)
-	}
-	return err
 }
 
 func (w *yamuxWrapStream) Read(p []byte) (n int, err error) {
 	n, err = w.Stream.Read(p)
-	return n, wrapError(err)
+	return n, wrapYAMuxError(err)
 }
 
 func (w *yamuxWrapStream) Write(p []byte) (n int, err error) {
 	n, err = w.Stream.Write(p)
-	return n, wrapError(err)
+	return n, wrapYAMuxError(err)
 }
 
 func (w *yamuxWrapStream) CloseWrite() error {
@@ -133,6 +138,13 @@ func (w *yamuxWrapStream) CloseWrite() error {
 
 func (w *yamuxWrapStream) Upstream() any {
 	return w.Stream
+}
+
+func wrapYAMuxError(err error) error {
+	if err == yamux.ErrStreamClosed {
+		return io.EOF
+	}
+	return err
 }
 
 func smuxConfig() *smux.Config {

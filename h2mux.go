@@ -58,7 +58,11 @@ func (s *h2MuxServerSession) ServeHTTP(writer http.ResponseWriter, request *http
 	s.active.Add(1)
 	defer s.active.Add(-1)
 	writer.WriteHeader(http.StatusOK)
-	conn := newHTTP2Wrapper(newHTTPConn(request.Body, writer), writer.(http.Flusher))
+	conn := newHTTP2Wrapper(request, writer)
+	if err := conn.controller.Flush(); err != nil {
+		conn.Close()
+		return
+	}
 	select {
 	case s.inbound <- conn:
 	case <-s.done:
@@ -111,18 +115,25 @@ func (s *h2MuxServerSession) CanTakeNewRequest() bool {
 
 type h2MuxConnWrapper struct {
 	N.ExtendedConn
-	flusher http.Flusher
-	access  sync.Mutex
-	closed  bool
-	done    chan struct{}
+	ctx        context.Context
+	controller *http.ResponseController
+	access     sync.Mutex
+	closed     bool
+	closeOnce  sync.Once
+	done       chan struct{}
 }
 
-func newHTTP2Wrapper(conn net.Conn, flusher http.Flusher) *h2MuxConnWrapper {
+func newHTTP2Wrapper(request *http.Request, writer http.ResponseWriter) *h2MuxConnWrapper {
 	return &h2MuxConnWrapper{
-		ExtendedConn: bufio.NewExtendedConn(conn),
-		flusher:      flusher,
+		ExtendedConn: bufio.NewExtendedConn(&httpConn{reader: request.Body, writer: writer}),
+		ctx:          request.Context(),
+		controller:   http.NewResponseController(writer),
 		done:         make(chan struct{}),
 	}
+}
+
+func (w *h2MuxConnWrapper) NotifyClose(callback func()) {
+	context.AfterFunc(w.ctx, callback)
 }
 
 func (w *h2MuxConnWrapper) Write(p []byte) (n int, err error) {
@@ -133,7 +144,7 @@ func (w *h2MuxConnWrapper) Write(p []byte) (n int, err error) {
 	}
 	n, err = w.ExtendedConn.Write(p)
 	if err == nil {
-		w.flusher.Flush()
+		err = w.controller.Flush()
 	}
 	return
 }
@@ -142,25 +153,29 @@ func (w *h2MuxConnWrapper) WriteBuffer(buffer *buf.Buffer) error {
 	w.access.Lock()
 	defer w.access.Unlock()
 	if w.closed {
+		buffer.Release()
 		return net.ErrClosed
 	}
 	err := w.ExtendedConn.WriteBuffer(buffer)
 	if err == nil {
-		w.flusher.Flush()
+		err = w.controller.Flush()
 	}
 	return err
 }
 
 func (w *h2MuxConnWrapper) Close() error {
-	w.access.Lock()
-	select {
-	case <-w.done:
-	default:
+	var err error
+	w.closeOnce.Do(func() {
+		if !w.access.TryLock() {
+			err = w.controller.SetWriteDeadline(time.Now())
+			w.access.Lock()
+		}
+		w.closed = true
+		w.access.Unlock()
+		err = E.Errors(err, w.ExtendedConn.Close())
 		close(w.done)
-	}
-	w.closed = true
-	w.access.Unlock()
-	return w.ExtendedConn.Close()
+	})
+	return err
 }
 
 func (w *h2MuxConnWrapper) Upstream() any {
@@ -208,27 +223,25 @@ func (s *h2MuxClientSession) Open() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	pipeInReader, pipeInWriter := io.Pipe()
+	connCtx, cancel := context.WithCancel(context.Background())
+	streamCtx, onClose := context.WithCancel(connCtx)
 	request := &http.Request{
 		Method: http.MethodConnect,
-		Body:   pipeInReader,
+		Body:   &httpRequestBody{PipeReader: pipeInReader, onClose: onClose},
 		Header: make(http.Header),
 		URL:    &url.URL{Scheme: "https", Host: "localhost"},
 	}
-	connCtx, cancel := context.WithCancel(context.Background())
 	request = request.WithContext(connCtx)
-	conn := newLateHTTPConn(pipeInWriter, cancel)
-	requestDone := make(chan struct{})
-	go func() {
-		select {
-		case <-requestDone:
-			return
-		case <-time.After(TCPTimeout):
-			cancel()
-		}
-	}()
+	conn := &httpClientConn{
+		httpConn: httpConn{writer: pipeInWriter},
+		create:   make(chan struct{}),
+		ctx:      streamCtx,
+		cancel:   cancel,
+	}
+	timer := time.AfterFunc(TCPTimeout, cancel)
 	go func() {
 		response, err := s.transport.RoundTrip(request)
-		close(requestDone)
+		timer.Stop()
 		if err != nil {
 			conn.setup(nil, err)
 		} else if response.StatusCode != 200 {

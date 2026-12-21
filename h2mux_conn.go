@@ -16,29 +16,30 @@ import (
 type httpConn struct {
 	reader io.Reader
 	writer io.Writer
+}
+
+type httpRequestBody struct {
+	*io.PipeReader
+	onClose context.CancelFunc
+}
+
+func (b *httpRequestBody) Close() error {
+	err := b.PipeReader.Close()
+	b.onClose()
+	return err
+}
+
+type httpClientConn struct {
+	httpConn
 	create chan struct{}
 	err    error
+	ctx    context.Context
 	cancel context.CancelFunc
 	access sync.Mutex
 	closed bool
 }
 
-func newHTTPConn(reader io.Reader, writer io.Writer) *httpConn {
-	return &httpConn{
-		reader: reader,
-		writer: writer,
-	}
-}
-
-func newLateHTTPConn(writer io.Writer, cancel context.CancelFunc) *httpConn {
-	return &httpConn{
-		create: make(chan struct{}),
-		writer: writer,
-		cancel: cancel,
-	}
-}
-
-func (c *httpConn) setup(reader io.Reader, err error) {
+func (c *httpClientConn) setup(reader io.Reader, err error) {
 	c.access.Lock()
 	closed := c.closed
 	if closed {
@@ -54,13 +55,19 @@ func (c *httpConn) setup(reader io.Reader, err error) {
 	}
 }
 
-func (c *httpConn) Read(b []byte) (n int, err error) {
-	if c.create != nil {
-		<-c.create
-		if c.err != nil {
-			return 0, baderror.WrapH2(c.err)
-		}
+func (c *httpClientConn) Read(b []byte) (n int, err error) {
+	<-c.create
+	if c.err != nil {
+		return 0, baderror.WrapH2(c.err)
 	}
+	return c.httpConn.Read(b)
+}
+
+func (c *httpClientConn) NotifyClose(callback func()) {
+	context.AfterFunc(c.ctx, callback)
+}
+
+func (c *httpConn) Read(b []byte) (n int, err error) {
 	n, err = c.reader.Read(b)
 	return n, baderror.WrapH2(err)
 }
@@ -71,21 +78,22 @@ func (c *httpConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *httpConn) Close() error {
+	return common.Close(c.reader, c.writer)
+}
+
+func (c *httpClientConn) Close() error {
 	c.access.Lock()
 	if c.closed {
 		c.access.Unlock()
 		return net.ErrClosed
 	}
 	c.closed = true
-	reader := c.reader
 	c.access.Unlock()
-	if c.cancel != nil {
-		c.cancel()
-	}
-	return common.Close(reader, c.writer)
+	c.cancel()
+	return c.httpConn.Close()
 }
 
-func (c *httpConn) CloseWrite() error {
+func (c *httpClientConn) CloseWrite() error {
 	return common.Close(c.writer)
 }
 

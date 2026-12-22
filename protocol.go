@@ -99,7 +99,7 @@ func EncodeRequest(request Request, payload []byte) *buf.Buffer {
 		common.Must(binary.Write(buffer, binary.BigEndian, request.Padding))
 		if request.Padding {
 			common.Must(binary.Write(buffer, binary.BigEndian, paddingLen))
-			buffer.Extend(int(paddingLen))
+			common.Must(buffer.WriteZeroN(int(paddingLen)))
 		}
 	}
 	common.Must1(buffer.Write(payload))

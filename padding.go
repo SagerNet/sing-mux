@@ -119,7 +119,7 @@ func (c *paddingConn) write(p []byte) (n int, err error) {
 		binary.BigEndian.PutUint16(header[:2], uint16(len(p)))
 		binary.BigEndian.PutUint16(header[2:], uint16(paddingLen))
 		common.Must1(buffer.Write(p))
-		buffer.Extend(paddingLen)
+		common.Must(buffer.WriteZeroN(paddingLen))
 		_, err = c.ExtendedConn.Write(buffer.Bytes())
 		if err == nil {
 			n = len(p)
@@ -191,7 +191,7 @@ func (c *paddingConn) WriteBuffer(buffer *buf.Buffer) error {
 		header := buffer.ExtendHeader(4)
 		binary.BigEndian.PutUint16(header[:2], uint16(bufferLen))
 		binary.BigEndian.PutUint16(header[2:], uint16(paddingLen))
-		buffer.Extend(paddingLen)
+		common.Must(buffer.WriteZeroN(paddingLen))
 		c.writePadding++
 	}
 	return c.ExtendedConn.WriteBuffer(buffer)
@@ -231,7 +231,7 @@ func (c *vectorisedPaddingConn) WriteVectorised(buffers []*buf.Buffer) error {
 		)
 		c.writePadding++
 		padding := buf.NewSize(paddingLen)
-		padding.Extend(paddingLen)
+		common.Must(padding.WriteZeroN(paddingLen))
 		buffers = append(append([]*buf.Buffer{header}, buffers...), padding)
 	}
 	return c.writer.WriteVectorised(buffers)
